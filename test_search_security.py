@@ -382,6 +382,30 @@ def test_live(base: str) -> None:
         record(response.status_code == 422,
                f"rejected {params} -> {response.status_code}")
 
+    # The machine of the write surface must not be published. Nothing
+    # consumes it -- the only client is the React app served from this same
+    # process, written against the endpoints rather than generated from the
+    # schema -- while it spells out POST /api/ingest/{chain} and
+    # POST /scrape/{chain} field by field, which is the document someone
+    # would want the moment the shared token leaked.
+    for path in ("/openapi.json", "/docs", "/redoc"):
+        page = get(path)
+        served_schema = "application/json" in page.headers.get("content-type", "")
+        record(not served_schema, f"{path} does not serve a schema")
+        record("/api/ingest/" not in page.text,
+               f"{path} does not advertise the ingest endpoint")
+        record("securitySchemes" not in page.text and "swagger" not in page.text.lower(),
+               f"{path} does not serve api documentation")
+
+    # And the write paths still refuse an anonymous caller BEFORE they parse
+    # the body. Checking the token inside the handler meant FastAPI validated
+    # first, so posting nonsense returned a 422 listing every field it wanted.
+    probe = session.post(f"{base}/api/ingest/planet", json={}, timeout=30)
+    record(probe.status_code in (401, 403, 503),
+           f"anonymous ingest is refused, not validated ({probe.status_code})")
+    record("source_theatre_id" not in probe.text,
+           "the refusal does not leak the payload shape")
+
     # Still alive and still correct after all of that.
     final = get("/api/movies?limit=5")
     record(final.status_code == 200 and len(final.json()) > 0,

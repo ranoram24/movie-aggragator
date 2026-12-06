@@ -68,7 +68,31 @@ async def lifespan(app: FastAPI):
     await scheduler.stop(_tasks)
 
 
-app = FastAPI(title="Movie Screenings Aggregator", lifespan=lifespan)
+# The interactive docs and the schema behind them are OFF unless asked for.
+#
+# Nothing consumes them: the only client of this API is the React app served
+# from this same process, and it is written against the endpoints rather than
+# generated from the schema. What /openapi.json does do is hand a stranger a
+# complete map of the write surface -- POST /api/ingest/{chain} and
+# POST /scrape/{chain}, with all twenty request models spelled out field by
+# field. Both are behind the shared token, so this is disclosure and not an
+# open door, but it is the exact document someone would want in order to
+# push forged screenings the moment that token leaked, and the ticket-link
+# allowlist exists because forged screenings are the threat worth taking
+# seriously here.
+#
+# Set ENABLE_API_DOCS=1 to get /docs, /redoc and /openapi.json back while
+# developing. Off is the default so that a deploy is never accidentally the
+# thing that publishes them.
+DOCS_ENABLED = os.getenv("ENABLE_API_DOCS", "") == "1"
+
+app = FastAPI(
+    title="Movie Screenings Aggregator",
+    lifespan=lifespan,
+    docs_url="/docs" if DOCS_ENABLED else None,
+    redoc_url="/redoc" if DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if DOCS_ENABLED else None,
+)
 
 # Only needed if the frontend ends up as a separate dev server on its own port
 # (React/Vite and friends). A server-rendered frontend is same-origin and does
@@ -282,7 +306,8 @@ else:
             "status": "ok",
             "note": "API only; no built frontend here. Run the Vite dev server, "
                     "or `npm run build` in frontend/ to have this serve it.",
-            "docs": "/docs",
+            # Only worth pointing at when it is actually being served.
+            "docs": "/docs" if DOCS_ENABLED else "set ENABLE_API_DOCS=1 to enable",
         }
 
 

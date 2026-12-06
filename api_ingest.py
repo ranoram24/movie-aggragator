@@ -18,7 +18,7 @@ from a scraped one once stored.
 
 import logging
 
-from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from pydantic import BaseModel
 
 import auth
@@ -149,7 +149,14 @@ def _finish_ingest() -> None:
         log.warning("post-ingest matching skipped: %s: %s", type(exc).__name__, exc)
 
 
-@router.post("/{chain}", response_model=IngestResult)
+# The token is a route dependency as well as a call in the body below, which
+# looks redundant and is not. Checking it only inside the function meant
+# FastAPI validated the request body first, so an anonymous caller posting
+# nonsense got a 422 listing every field it expected -- the payload shape
+# handed over for free, to exactly the caller who should learn nothing. As a
+# dependency the refusal is a 401 with no schema in it.
+@router.post("/{chain}", response_model=IngestResult,
+             dependencies=[Depends(auth.require_token)])
 def ingest(
     chain: str,
     payload: IngestPayload,
@@ -157,6 +164,8 @@ def ingest(
     x_ingest_token: str | None = Header(None),
 ):
     """Store one chain's scrape, exactly as a local sync would."""
+    # Belt and braces: the dependency above has already refused an unsigned
+    # caller, and this keeps the check true of the function on its own.
     auth.check_token(x_ingest_token)
     if chain not in SCRAPERS:
         raise HTTPException(404, f"Unknown chain '{chain}'. Options: {', '.join(SCRAPERS)}")

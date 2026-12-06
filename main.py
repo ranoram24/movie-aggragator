@@ -2,10 +2,11 @@ import asyncio
 import logging
 import os
 import time
+from datetime import datetime
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -14,6 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy import func
 
 import auth
+import localtime
 import migrate
 import scheduler
 from api_ingest import router as ingest_router
@@ -261,6 +263,93 @@ class SourceStats(BaseModel):
 class StatsResponse(BaseModel):
     sources: list[SourceStats]
     total_screenings: int
+
+
+# ---------------------------------------------------------------- freshness
+#
+# Whether the DATA is current, as opposed to whether the process is up.
+# Deliberately a separate endpoint from /health, because the two failures are
+# unrelated and want opposite responses: Fly restarts a machine whose /health
+# fails, and restarting fixes nothing about a chain that has stopped arriving.
+#
+# This exists because a chain can go quiet without anything saying so. Cinema
+# City's site was rebuilt and the scraper broke; the cdg host died; Movieland
+# is pushed in from a PC at home that can be asleep. Every one of those was
+# found by a person noticing, days later, that something looked wrong.
+#
+# Unauthenticated on purpose, and it says very little: a verdict and the names
+# of any stale chains, which are already public on every film page. That is so
+# a free uptime monitor can poll it and mail you, without a header it probably
+# cannot send.
+FRESHNESS_FLOOR_HOURS = int(os.getenv("FRESHNESS_FLOOR_HOURS", 8))
+
+
+class FreshnessResponse(BaseModel):
+    status: str                      # "ok" | "stale"
+    stale: list[str]
+    checked: dict[str, float | None]  # chain -> hours since last seen
+
+
+def _hours_since_scrape(db) -> dict[str, float | None]:
+    """Hours since each chain's screenings were last written, by chain key.
+
+    Keys on screenings.last_verified_at, which a full scrape stamps and the
+    ingest endpoint stamps the same way -- so a chain pushed from elsewhere is
+    measured exactly like one scraped here, which is the point.
+    """
+    from models import CinemaSource, Screening, SourceMovieListing
+
+    now = datetime.fromisoformat(localtime.now_iso())
+    rows = (
+        db.query(CinemaSource.key, func.max(Screening.last_verified_at))
+        .join(SourceMovieListing, SourceMovieListing.cinema_source_id == CinemaSource.id)
+        .join(Screening, Screening.source_movie_listing_id == SourceMovieListing.id)
+        .group_by(CinemaSource.key)
+        .all()
+    )
+    ages: dict[str, float | None] = {}
+    for key, last_seen in rows:
+        if not last_seen:
+            ages[key] = None
+            continue
+        try:
+            ages[key] = round(
+                (now - datetime.fromisoformat(last_seen)).total_seconds() / 3600, 1)
+        except ValueError:
+            ages[key] = None
+    return ages
+
+
+def _stale_after(chain: str) -> float:
+    """How old is too old for one chain, in hours.
+
+    Twice its own interval, floored, so a chain polled every six hours is not
+    called stale for missing one run while a two-hourly one still is. Chains
+    this host does not scrape have no interval here and take the floor.
+    """
+    interval = scheduler.INTERVALS.get(chain)
+    return max(FRESHNESS_FLOOR_HOURS, 2 * interval / 3600) if interval else FRESHNESS_FLOOR_HOURS
+
+
+@app.get("/health/freshness", response_model=FreshnessResponse)
+def freshness(response: Response) -> FreshnessResponse:
+    """503 when any chain's data has stopped arriving. For an uptime monitor."""
+    db = SessionLocal()
+    try:
+        ages = _hours_since_scrape(db)
+    finally:
+        db.close()
+
+    stale = sorted(
+        chain for chain, age in ages.items()
+        if age is None or age > _stale_after(chain)
+    )
+    if stale:
+        # 503 so a monitor treats it as down and tells somebody.
+        response.status_code = 503
+        logging.getLogger("scraper").warning("stale chains: %s", ", ".join(stale))
+    return FreshnessResponse(status="stale" if stale else "ok",
+                             stale=stale, checked=ages)
 
 
 # The one operational endpoint that stays open, because Fly's health check

@@ -425,6 +425,20 @@ def test_live(base: str) -> None:
     for leak in ("last_error", "screenings", "interval", "token", "DATABASE"):
         record(leak not in health.text, f"/health does not leak {leak}")
 
+    # /health/freshness is unauthenticated so a free uptime monitor can poll
+    # it, which makes what it says worth pinning down. A verdict, the names of
+    # stale chains and an age in hours -- the chain names are on every film
+    # page already, and an age is not an internal.
+    fresh = get("/health/freshness")
+    record(fresh.status_code in (200, 503),
+           f"freshness answers with a verdict ({fresh.status_code})")
+    for leak in ("last_error", "Traceback", "token", "DATABASE", "/data/",
+                 "ticket_url", "interval"):
+        record(leak not in fresh.text, f"/health/freshness does not leak {leak}")
+    body = fresh.json()
+    record(set(body) == {"status", "stale", "checked"},
+           f"freshness says only what it must: {sorted(body)}")
+
     # Still alive and still correct after all of that.
     final = get("/api/movies?limit=5")
     record(final.status_code == 200 and len(final.json()) > 0,

@@ -49,7 +49,16 @@ primary_region = "fra"   # Frankfurt
   # Verified against cloudscraper, TLS fingerprint impersonation and a real
   # headless Chromium, all of which fail identically. Their data is pushed in
   # from a machine that can reach them; see push_local.py.
-  SCRAPE_SKIP_CHAINS = "movieland,planet"
+  # Planet came off this list in December 2026: it had blocked the
+  # datacenter, and it no longer does -- the scraper was run on the machine
+  # and returned 6 theatres and 49 films. That is 2,538 of the ~3,500
+  # screenings that used to depend on a PC at home being awake.
+  #
+  # Movieland stays. It answers Fly with HTTP 403 and cf-mitigated=challenge,
+  # which is Cloudflare's bot challenge against datacenter traffic rather
+  # than anything about Fly, so another provider would most likely meet the
+  # same wall.
+  SCRAPE_SKIP_CHAINS = "movieland"
 
 [http_service]
   internal_port = 8080

@@ -37,7 +37,13 @@ load_dotenv()
 
 # The chains the server cannot scrape itself. Everything else is left alone --
 # pushing a chain the server already handles would just duplicate work.
-BLOCKED_CHAINS = ["movieland", "planet"]
+#
+# Planet was removed in December 2026. It used to refuse the datacenter and
+# no longer does, so the server fetches it directly and this machine is down
+# to one chain. Keep this in step with SCRAPE_SKIP_CHAINS in fly.toml: a
+# chain in both is scraped twice, and a chain in neither is not scraped at
+# all, which is the quieter and worse mistake.
+BLOCKED_CHAINS = ["movieland"]
 
 INGEST_URL = os.getenv("INGEST_URL", "https://on-cinema-now.fly.dev").rstrip("/")
 INGEST_TOKEN = os.getenv("INGEST_TOKEN", "")

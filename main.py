@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -106,6 +108,84 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+# ---------------------------------------------------------------- rate limit
+#
+# /api/movies cannot be put behind the token and should not be: the browser
+# calls it, so any secret the page needs is in the bundle and readable by
+# anyone who opens devtools. The data is not secret either -- every field it
+# returns is already drawn on screen.
+#
+# What IS worth defending is the cost. One /api/movies is ~0.45s of real work
+# on a shared CPU with 512MB and a single machine: a DISTINCT join over every
+# upcoming screening, the duplicate flagging over every pair of cards, and
+# the canonical-id pass. Reading it is free for the caller and expensive for
+# us, which is the asymmetry worth capping.
+#
+# Fixed window per client address, in memory, no dependency. In memory is
+# right here precisely because there is one machine -- min_machines_running
+# is 1 and auto_stop is off so the scraper keeps running -- so there is no
+# second process whose counters would disagree.
+RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", 120))
+
+# Enough that real browsing never notices: a visit is a handful of calls, and
+# a film page is one more. Set to 0 to switch the limit off.
+_RATE_WINDOW = 60.0
+# Bounds the memory a flood of distinct addresses can cost.
+_RATE_MAX_CLIENTS = 20_000
+_rate_counters: dict[str, tuple[float, int]] = {}
+
+
+def _client_key(request: Request) -> str:
+    """Who to count against.
+
+    Fly-Client-IP only, never X-Forwarded-For. The proxy sets the former
+    itself and overwrites whatever arrived, while the latter is a request
+    header a caller writes -- trusting it would let anyone have a fresh
+    quota per request by varying one string, which is worse than no limit
+    because it would look like one.
+    """
+    return request.headers.get("Fly-Client-IP") or (
+        request.client.host if request.client else "unknown"
+    )
+
+
+@app.middleware("http")
+async def rate_limit(request: Request, call_next):
+    # Scoped to the product API. /health is Fly's own check and must never be
+    # throttled, and the static bundle is cheap to serve.
+    if RATE_LIMIT_PER_MINUTE <= 0 or not request.url.path.startswith("/api/"):
+        return await call_next(request)
+
+    now = time.monotonic()
+    key = _client_key(request)
+    window_start, count = _rate_counters.get(key, (now, 0))
+
+    if now - window_start >= _RATE_WINDOW:
+        window_start, count = now, 0
+
+    if count >= RATE_LIMIT_PER_MINUTE:
+        retry_after = max(1, int(_RATE_WINDOW - (now - window_start)))
+        # main.py has no module-level logger; it uses named loggers inline.
+        logging.getLogger("scraper").warning(
+            "rate limited %s on %s", key, request.url.path)
+        return JSONResponse(
+            {"detail": "Too many requests."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    _rate_counters[key] = (window_start, count + 1)
+
+    # Drop expired entries only when the table has actually grown, so the
+    # common path stays a single dict lookup.
+    if len(_rate_counters) > _RATE_MAX_CLIENTS:
+        for stale in [k for k, (started, _) in _rate_counters.items()
+                      if now - started >= _RATE_WINDOW]:
+            del _rate_counters[stale]
+
+    return await call_next(request)
+
 
 # Product API (what's playing / showtimes) lives in its own module; this file
 # stays the scraper control plane.

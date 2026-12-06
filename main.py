@@ -183,6 +183,10 @@ class StatsResponse(BaseModel):
     total_screenings: int
 
 
+# The one operational endpoint that stays open, because Fly's health check
+# calls it unauthenticated (see [checks.health] in fly.toml). It says only
+# that the process is up and which chains it knows -- the same five names the
+# app shows on every film page.
 @app.get("/health")
 def health() -> RootResponse:
     """Liveness check. Not on "/" -- that path belongs to the React app in
@@ -190,7 +194,16 @@ def health() -> RootResponse:
     return {"status": "ok", "chains": list(SCRAPERS)}
 
 
-@app.get("/scrape/status")
+# Behind the token, like the endpoints that write. Nothing in the app reads
+# it -- the React frontend never asks for it -- so the only caller is whoever
+# is operating this server, and it reports things an operator needs and a
+# stranger has no business with: when each chain last succeeded, how often it
+# is polled, and last_error, which is a raw exception string and therefore
+# whatever that exception happened to contain.
+#
+# There is no way to stop somebody TYPING a url. There is only answering or
+# not, and the answer to an unsigned caller should be no.
+@app.get("/scrape/status", dependencies=[Depends(auth.require_token)])
 def scrape_status() -> ScrapeStatusResponse:
     """What each background scraper is doing and when it last succeeded."""
     return {
@@ -228,7 +241,9 @@ async def scrape_now(chain: str) -> ScrapeStartedResponse:
     return {"started": chain, "note": "runs in the background; poll /scrape/status"}
 
 
-@app.get("/stats")
+# Same reasoning as /scrape/status: an operator's view of the database, read
+# by nothing in the app.
+@app.get("/stats", dependencies=[Depends(auth.require_token)])
 def stats() -> StatsResponse:
     """Row counts per chain, straight from the database."""
     db = SessionLocal()

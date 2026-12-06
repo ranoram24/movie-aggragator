@@ -406,6 +406,25 @@ def test_live(base: str) -> None:
     record("source_theatre_id" not in probe.text,
            "the refusal does not leak the payload shape")
 
+    # Operational endpoints: an operator's view, read by nothing in the app,
+    # so an unsigned caller gets nothing. /scrape/status in particular carries
+    # last_error, which is a raw exception string and so contains whatever
+    # that exception did.
+    for path in ("/scrape/status", "/stats"):
+        page = get(path)
+        record(page.status_code in (401, 403, 503),
+               f"{path} refuses an unsigned caller ({page.status_code})")
+        for leak in ("last_error", "last_success", "intervals_seconds",
+                     "total_screenings"):
+            record(leak not in page.text, f"{path} does not leak {leak}")
+
+    # /health stays open on purpose: Fly calls it unauthenticated as the
+    # machine's health check. It must therefore say as little as possible.
+    health = get("/health")
+    record(health.status_code == 200, "health check is still reachable")
+    for leak in ("last_error", "screenings", "interval", "token", "DATABASE"):
+        record(leak not in health.text, f"/health does not leak {leak}")
+
     # Still alive and still correct after all of that.
     final = get("/api/movies?limit=5")
     record(final.status_code == 200 and len(final.json()) > 0,
